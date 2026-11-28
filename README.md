@@ -39,6 +39,85 @@ store.close_feed(feed)             # 结束订阅，放弃未确认交付
 - `close_feed` 后凭据永久失效；查、确认、关闭无效凭据抛 `UnknownFeed`（`UnknownView` 对视图同理），不会退回当前读。
 - 未启用额度的库上，这些入口抛 `RuntimeError`。布尔值不算整数，格式或范围错误抛 `ValueError`，拒绝不改变已提交状态。
 
+## 构建候选与投用
+
+路由编译这类场景需要「先构建、再试跑、后投用」：编译器借用一个固定视图分几次读取配置，产出一份运行进程可直接使用的字节产物；库把产物连同构建期间实际读到的内容存为候选；部署方显式投用，运行进程只取得明确投用且仍匹配当前配置的产物。全库只有一个正式运行位置。
+
+```python
+view = store.open_view()
+build = store.start_build(view)      # 借用活动视图；无效视图抛 UnknownView
+build.read_many(["cfg/default"])     # 点读同 read_many：缺失/已删除为 None，空字节是值
+build.scan_prefix("cfg/route%/")     # 字面前缀，空前缀匹配全部；空结果也是一次完整观察
+payload = compile(...)               # 产物对库不透明，库不推断编译器还依赖什么
+candidate = build.save(payload)      # 至少一次成功读取才可保存；保存后构建结束
+store.close_view(view)               # 保存后可立即释放视图
+
+store.preview_candidate(candidate)   # 试跑：取回原始产物字节，重开库仍有效，不受后续写入影响
+store.activate_candidate(candidate)  # 投用：全部观察与当前配置相等才替换，否则 StaleCandidate
+store.read_active()                  # ("not_active", None, None) / ("valid", id, payload) / ("stale", id, None)
+store.discard_candidate(candidate)   # 删除非激活候选；激活项（哪怕暂时失效）不能删
+```
+
+- 候选只绑定构建对象实际成功返回的读取：普通 store 读、别的构建的结果、调用方改过的返回字典都混不进来。保存候选不等于投用，配置写入也不必等待重新构建；保存时不要求配置仍与视图一致，但保存前关闭所借用的 view，后续读取或保存抛 `UnknownView`。
+- 资格比较：点观察按键的可见值（缺失与墓碑同为 `None`）；前缀观察按完整的可见键集合及各键字节值。无关键变化、同值重写不使产物失效；依赖内容完全恢复后，未被替换的激活项自动重新可读，不必再次投用。后来匹配键数超过构建读取上限也算配置已不同，不是运行读或写入的输入错误。资格判断与替换是同一个原子动作；一次 `read_active` 的选择、比对和产物来自同一个已提交状态。
+- 限制：每次点读须为非空键集合、键格式同 `apply`；前缀最长 256 字符；每个构建最多观察 32 个不同点键加前缀；单次前缀结果最多 256 键；观察总字节（键、前缀的 UTF-8 与值）最多 1 MiB，重复读取同一键或前缀不重复计量；产物最多 1 MiB；库中最多 64 个候选，ID 唯一且不复用。格式或越界、构建已结束、未读即保存、候选已满、删除激活项抛 `ValueError`，失败不留半个观察或半个候选；不存在的候选抛 `UnknownCandidate`。
+- 候选不是活动视图，不钉住历史；普通 `apply` 写入从不因候选存在或失效而被拒，失败的写入不改变正式选择或有效性。
+
+何时重新构建、何时投用：`read_active()` 返回 `"stale"` 说明当前配置已偏离激活候选的观察，运行方在内容恢复前只能拿到 `("stale", id, None)`，库不会自行改选其他候选。要升级产物时，从新的 `open_view()` 重新构建并保存候选，用 `preview_candidate` 试跑确认后显式 `activate_candidate`；只有全部观察与当前配置相等时投用才成功。下面的脚本 `example_deploy.py` 可直接运行（`python3 example_deploy.py`），演示构建、投用、配置偏离后失效、重新构建并再次投用的完整过程。
+
+```python
+#!/usr/bin/env python3
+"""Compile a route candidate from a pinned view, preview it, deploy it."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from revision_store import RevisionStore, StaleCandidate
+
+
+def compile_routes(build):
+    """产物完全由构建对象读到的内容生成。"""
+    default = build.read_many(["cfg/default"])["cfg/default"]
+    routes = build.scan_prefix("cfg/route%/")
+    lines = [f"default={default!r}"]
+    lines += [f"{key}={value!r}" for key, value in sorted(routes.items())]
+    return "\n".join(lines).encode("utf-8")
+
+
+def build_candidate(store):
+    view = store.open_view()
+    build = store.start_build(view)          # 借用活动视图
+    payload = compile_routes(build)
+    candidate = build.save(payload)          # 保存后构建结束
+    store.close_view(view)                   # 保存后即可释放视图
+    return candidate
+
+
+with TemporaryDirectory() as tmp:
+    store = RevisionStore(Path(tmp) / "store.db")
+    store.apply({"cfg/route%/main": b"v1"})
+
+    candidate = build_candidate(store)
+    print("运行读（未投用）:", store.read_active())
+    store.activate_candidate(candidate)      # 配置未偏离，资格判断通过
+    print("运行读（已投用）:", store.read_active())
+
+    store.apply({"cfg/route%/canary/new": b""})   # 配置偏离 → 产物失效
+    print("运行读（配置已变）:", store.read_active())
+
+    # 失效不自动换候选：从新的固定视图重新构建、试跑预览、显式投用
+    newer = build_candidate(store)
+    print("新候选预览:", store.preview_candidate(newer))
+    store.activate_candidate(newer)
+    print("运行读（重新投用）:", store.read_active())
+
+    try:
+        store.activate_candidate(candidate)  # 旧候选已不匹配当前配置
+    except StaleCandidate:
+        print("旧候选投用被拒：StaleCandidate，正式选择不变")
+```
+
+运行输出会显示：未投用时 `read_active()` 是 `("not_active", None, None)`；投用后取得产物；新增 canary 键后变为 `("stale", 1, None)` 且不返回旧 payload；重新构建的候选 2 经预览、显式投用后运行方才拿到新产物；旧候选再投用被 `StaleCandidate` 拒绝。
+
 ## 遇到 HistoryFull 怎么办
 
 `HistoryFull` 表示“本次写入没有生效”：修订号、历史、视图和订阅都保持写入前的状态。调用方不应假设写入已成功，而应让某条保留义务解除后重试同一批次：通常是让索引消费并确认更早的提交，或关闭已经不再需要的旧视图。下面的脚本 `example_retry.py` 可直接运行（`python3 example_retry.py`），演示先在额度内写满、被拒、索引确认后重试成功。
@@ -85,9 +164,10 @@ Python 3.9+，仅标准库；演示用自制数据及临时 SQLite 文件。
 python3 -m unittest discover -s tests -v
 python3 demo.py
 python3 example_retry.py
+python3 example_deploy.py
 ```
 
-可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察。
+可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化。
 
 ## 设计取舍
 
