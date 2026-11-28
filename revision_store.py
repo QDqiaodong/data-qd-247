@@ -19,11 +19,20 @@ under the literal prefixes ``alloc/pool/`` and ``alloc/route/`` must always
 form a valid allocation (pool capacities 1-128, route targets never dangling,
 no pool over capacity), and ``retire_pools()`` atomically retires a set of
 pools while migrating every affected route to a fallback pool.
+
+A managed allocation can additionally be mirrored into a separate, dedicated
+SQLite file through ``RouteMirror`` / ``prepare_route_mirror()`` /
+``sync_route_mirror()``.  The mirror process only ever opens its own file; the
+two-phase delivery (persist on the target, then acknowledge on the source)
+keeps every delivered revision durable and makes the source retain managed
+history until the mirror has acknowledged it, so a backlogged mirror applies
+ordinary backpressure via ``HistoryFull``.
 """
 
 import json
 import re
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
 
 
@@ -120,6 +129,19 @@ class RevisionStore:
                     key TEXT NOT NULL, value BLOB NOT NULL,
                     PRIMARY KEY (candidate_id, prefix, key)
                 );
+                CREATE TABLE IF NOT EXISTS store_identity (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), uuid TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mirror_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    source_uuid TEXT NOT NULL,
+                    mirror_uuid TEXT NOT NULL,
+                    start_rev INTEGER NOT NULL,
+                    phase TEXT NOT NULL,
+                    delivered_rev INTEGER NOT NULL,
+                    acked_rev INTEGER NOT NULL,
+                    committed INTEGER NOT NULL DEFAULT 0
+                );
                 COMMIT;
             """)
 
@@ -207,9 +229,52 @@ class RevisionStore:
                 return False
         return True
 
+    # A managed key is one under the two literal managed prefixes.
+    _MANAGED_KEY = ("(%s OR %s)" % (
+        "substr(history.key, 1, %d) = '%s'" % (len(POOL_PREFIX), POOL_PREFIX),
+        "substr(history.key, 1, %d) = '%s'" % (len(ROUTE_PREFIX), ROUTE_PREFIX)))
+
     # A history row is retained when it is the newest version of its key (the
-    # current read), the newest version at any open view's revision, or an
-    # unacknowledged event for a subscription whose literal prefix matches.
+    # current read), the newest version at any open view's revision, an
+    # unacknowledged event for a subscription whose literal prefix matches, or
+    # a managed version the registered route mirror still has to deliver.
+    #
+    # The mirror splits into two obligations:
+    #   * the registered starting cut is pinned physically across restarts and
+    #     compact() until the snapshot is acknowledged, but never costs budget
+    #     (the "at most one extra starting cut" allowance);
+    #   * every managed commit past the acknowledged point is pinned and also
+    #     counts against the history budget like an unacknowledged event.
+    _MIRROR_SNAPSHOT_FREE = """(
+            (SELECT ms.phase FROM mirror_state AS ms WHERE ms.id = 1) = 'snapshot'
+            AND %s
+            AND history.rev <= (
+                SELECT ms2.start_rev FROM mirror_state AS ms2 WHERE ms2.id = 1
+            )
+        )""" % _MANAGED_KEY
+
+    # Managed commits past the acknowledged point are pinned and count against
+    # the history budget like unacknowledged subscription events.  The mirror
+    # replays per-commit events (never a replacement with the current value),
+    # so an older managed row that still belongs to an unacknowledged event
+    # must stay even when a newer version of the same key exists.  Rows at or
+    # below the acknowledged point are released; the newest row of every key
+    # is already covered by the current-read branch of the retention union.
+    _MIRROR_BUDGET = """(
+            %s
+            AND history.rev > (
+                SELECT CASE ms.phase
+                    WHEN 'snapshot' THEN ms.start_rev
+                    ELSE ms.acked_rev
+                END
+                FROM mirror_state AS ms WHERE ms.id = 1
+            )
+            AND EXISTS (
+                SELECT 1 FROM history AS newer
+                WHERE newer.key = history.key AND newer.rev > history.rev
+            )
+        )""" % _MANAGED_KEY
+
     _KEEP = """(
         NOT EXISTS (
             SELECT 1 FROM history AS newer
@@ -230,10 +295,38 @@ class RevisionStore:
             WHERE f.ack_rev < history.rev
               AND substr(history.key, 1, length(f.prefix)) = f.prefix
         )
-    )"""
+        OR %s
+        OR %s
+    )""" % (_MIRROR_SNAPSHOT_FREE, _MIRROR_BUDGET)
+
+    # The subset of the retention union that occupies the history budget:
+    # the snapshot pin above is deliberately excluded.
+    _BUDGET_KEEP = """(
+        NOT EXISTS (
+            SELECT 1 FROM history AS newer
+            WHERE newer.key = history.key AND newer.rev > history.rev
+        )
+        OR EXISTS (
+            SELECT 1 FROM views AS v
+            WHERE v.rev >= history.rev
+              AND NOT EXISTS (
+                  SELECT 1 FROM history AS newer
+                  WHERE newer.key = history.key
+                    AND newer.rev > history.rev
+                    AND newer.rev <= v.rev
+              )
+        )
+        OR EXISTS (
+            SELECT 1 FROM feeds AS f
+            WHERE f.ack_rev < history.rev
+              AND substr(history.key, 1, length(f.prefix)) = f.prefix
+        )
+        OR %s
+    )""" % _MIRROR_BUDGET
 
     def _required_count(self, db):
-        return db.execute("SELECT COUNT(*) FROM history WHERE " + self._KEEP).fetchone()[0]
+        return db.execute(
+            "SELECT COUNT(*) FROM history WHERE " + self._BUDGET_KEEP).fetchone()[0]
 
     def _reclaim(self, db):
         """Delete all rows outside the retention union and return the count."""
@@ -681,6 +774,163 @@ class RevisionStore:
             return None
 
     # ------------------------------------------------------------------
+    # managed route mirror: registration and two-phase delivery
+
+    def _store_uuid(self, db):
+        """Return this database's persistent identity, creating it once."""
+        row = db.execute("SELECT uuid FROM store_identity WHERE id = 1").fetchone()
+        if row is not None:
+            return row[0]
+        new_uuid = uuid.uuid4().hex
+        db.execute("INSERT INTO store_identity(id, uuid) VALUES (1, ?)",
+                   (new_uuid,))
+        return new_uuid
+
+    @staticmethod
+    def _managed_rows_at(db, rev):
+        """All visible managed (key, value) rows at revision rev, key ordered."""
+        rows = {}
+        for prefix in (RevisionStore.POOL_PREFIX, RevisionStore.ROUTE_PREFIX):
+            rows.update(RevisionStore._visible_members(db, prefix, rev))
+        return sorted(rows.items())
+
+    @staticmethod
+    def _mirror_state(db):
+        return db.execute(
+            "SELECT source_uuid, mirror_uuid, start_rev, phase, "
+            "delivered_rev, acked_rev, committed FROM mirror_state WHERE id = 1"
+        ).fetchone()
+
+    def prepare_route_mirror(self, mirror):
+        """Register a dedicated mirror file; return the starting revision S.
+
+        Requires both route integrity and a history budget.  Registration
+        never produces a config revision and the starting cut itself does not
+        cost extra budget; re-registering the same source/target pair after a
+        restart returns the original S without resetting progress.
+        """
+        if not isinstance(mirror, RouteMirror):
+            raise ValueError("mirror must be a RouteMirror instance")
+        with self._transaction(write=True) as db:
+            if not self._integrity_enabled(db):
+                raise RuntimeError("route integrity is not enabled")
+            if self._budget_limit(db) is None:
+                raise RuntimeError("a history budget is required for route mirrors")
+            source_uuid = self._store_uuid(db)
+            mirror_id = mirror.identity
+            state = self._mirror_state(db)
+            if state is not None:
+                bound_source, bound_mirror, start_rev = state[0], state[1], state[2]
+                if bound_mirror != mirror_id:
+                    raise ValueError("this source is already bound to another mirror")
+                mirror._check_source(source_uuid)
+                return start_rev
+            mirror._check_source(source_uuid, register=True)
+            start_rev = self._revision(db)
+            db.execute(
+                "INSERT INTO mirror_state(id, source_uuid, mirror_uuid, "
+                "start_rev, phase, delivered_rev, acked_rev) "
+                "VALUES (1, ?, ?, ?, 'snapshot', 0, 0)",
+                (source_uuid, mirror_id, start_rev))
+            return start_rev
+
+    @staticmethod
+    def _pending_delivery(state):
+        """Return (kind, revision) when the target committed but the source
+        has not acknowledged it yet, otherwise None."""
+        _source, _mirror, start_rev, phase, delivered_rev, acked_rev, committed = state
+        if not committed:
+            return None
+        if phase == "snapshot":
+            return ("snapshot", start_rev)
+        return ("change", delivered_rev)
+
+    def _confirm_delivery(self, db, state):
+        """Finish the source-side acknowledgement of an already delivered unit."""
+        _source, _mirror, start_rev, phase, delivered_rev, _acked, _committed = state
+        if phase == "snapshot":
+            db.execute(
+                "UPDATE mirror_state SET phase = 'tracking', "
+                "delivered_rev = ?, acked_rev = ?, committed = 0 WHERE id = 1",
+                (start_rev, start_rev))
+        else:
+            db.execute(
+                "UPDATE mirror_state SET acked_rev = ?, committed = 0 "
+                "WHERE id = 1", (delivered_rev,))
+
+    def sync_route_mirror(self, mirror, *, checkpoint=None):
+        """Deliver exactly one unit to the mirror, or finish a pending ack.
+
+        Returns ``("snapshot", S)`` for the initial full delivery,
+        ``("change", revision)`` for a managed commit, and ``None`` when the
+        mirror is already level with the source.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable or None")
+        if not isinstance(mirror, RouteMirror):
+            raise ValueError("mirror must be a RouteMirror instance")
+        with self._transaction(write=True) as db:
+            state = self._mirror_state(db)
+            if state is None:
+                raise RuntimeError("route mirror is not registered")
+            source_uuid, mirror_id, start_rev = state[0], state[1], state[2]
+            if mirror_id != mirror.identity:
+                raise ValueError("mirror does not match the registered target")
+            mirror._check_source(source_uuid)
+
+            # Crash recovery: the target already committed this unit; only the
+            # source-side acknowledgement remains.  Never republish, never call
+            # the checkpoint callback, never touch an ordinary subscription.
+            pending = self._pending_delivery(state)
+            if pending is not None:
+                self._confirm_delivery(db, state)
+                return pending
+
+            now = self._revision(db)
+            if state[3] == "snapshot":
+                kind, revision, delivered = (
+                    "snapshot", start_rev, start_rev)
+                payload = self._managed_rows_at(db, start_rev)
+            else:
+                row = db.execute(
+                    "SELECT MIN(rev) FROM history WHERE rev > ? AND ("
+                    + self._MANAGED_KEY + ")", (state[5],)).fetchone()
+                if row is None or row[0] is None or row[0] > now:
+                    return None                       # empty poll: no callback
+                revision = row[0]
+                changes = db.execute(
+                    "SELECT key, value FROM history WHERE rev = ? AND ("
+                    + self._MANAGED_KEY + ") ORDER BY key",
+                    (revision,)).fetchall()
+                kind, delivered = "change", revision
+                payload = changes
+
+        # The target commit is its own transaction on the independent file.
+        # A crash before it leaves the source state untouched; a crash after it
+        # but before the next transaction is healed as a pending delivery.
+        if checkpoint is not None:
+            checkpoint("before_commit", kind, revision)
+        if kind == "snapshot":
+            mirror._publish_snapshot(revision, payload)
+        else:
+            mirror._apply_change(revision, payload)
+        with self._transaction(write=True) as db:
+            state = self._mirror_state(db)
+            if source_uuid != state[0] or mirror_id != state[1]:
+                raise ValueError("mirror binding changed during delivery")
+            if self._pending_delivery(state) is not None:
+                raise RuntimeError("another delivery is already awaiting acknowledgement")
+            db.execute(
+                "UPDATE mirror_state SET delivered_rev = ?, committed = 1 "
+                "WHERE id = 1", (delivered,))
+        if checkpoint is not None:
+            checkpoint("after_commit", kind, revision)
+        with self._transaction(write=True) as db:
+            state = self._mirror_state(db)
+            self._confirm_delivery(db, state)
+        return (kind, revision)
+
+    # ------------------------------------------------------------------
     # build candidates and deployment
 
     def start_build(self, view):
@@ -858,3 +1108,157 @@ class Build:
                             for key, value in members.items()))
         self._ended = True
         return cid
+
+class RouteMirror:
+    """A dedicated SQLite file holding managed pool/route deliveries.
+
+    The mirror only opens its own file and never touches the source database.
+    Before the first delivery has been committed ``read()`` returns ``None``;
+    afterwards it returns ``(source_revision, pools, routes)`` where ``pools``
+    maps a pool name to its integer capacity and ``routes`` maps a route name
+    to ``{"target": str, "fallbacks": [str, ...]}``.  The watermark and the
+    config in one read always come from the same committed delivery.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS mirror_meta (
+                    name TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mirror_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    source_uuid TEXT,
+                    source_rev INTEGER NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS pool_config (
+                    name TEXT PRIMARY KEY, capacity INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS route_config (
+                    name TEXT PRIMARY KEY,
+                    target TEXT NOT NULL,
+                    fallbacks TEXT NOT NULL
+                );
+                COMMIT;
+            """)
+            row = db.execute(
+                "SELECT value FROM mirror_meta WHERE name = 'mirror_uuid'"
+            ).fetchone()
+            if row is None:
+                self._uuid = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO mirror_meta(name, value) VALUES ('mirror_uuid', ?)",
+                    (self._uuid,))
+            else:
+                self._uuid = row[0]
+
+    @property
+    def identity(self):
+        return self._uuid
+
+    @contextmanager
+    def _transaction(self, write=False):
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def _check_source(self, source_uuid, register=False):
+        """Verify the binding to ``source_uuid``; bind on first registration."""
+        with self._transaction(write=True) as db:
+            row = db.execute(
+                "SELECT source_uuid FROM mirror_state WHERE id = 1").fetchone()
+            bound = None if row is None else row[0]
+            if bound is None:
+                if not register:
+                    raise ValueError("mirror has no registered source yet")
+                db.execute(
+                    "INSERT INTO mirror_state(id, source_uuid, source_rev, "
+                    "delivered) VALUES (1, ?, 0, 0)", (source_uuid,))
+                return None
+            if bound != source_uuid:
+                raise ValueError(
+                    "mirror already carries deliveries from another source")
+            return None
+
+    def _publish_snapshot(self, revision, rows):
+        """Replace the whole managed config with one complete starting cut."""
+        pools = []
+        routes = []
+        for key, value in rows:
+            if key.startswith(RevisionStore.POOL_PREFIX):
+                name, capacity = RevisionStore._parse_pool(key, value)
+                pools.append((name, capacity))
+            else:
+                name, target, fallbacks = RevisionStore._parse_route(key, value)
+                routes.append((name, target, json.dumps(fallbacks,
+                                                        separators=(",", ":"))))
+        with self._transaction(write=True) as db:
+            db.execute("DELETE FROM pool_config")
+            db.execute("DELETE FROM route_config")
+            db.executemany("INSERT INTO pool_config(name, capacity) VALUES (?, ?)",
+                           pools)
+            db.executemany(
+                "INSERT INTO route_config(name, target, fallbacks) VALUES (?, ?, ?)",
+                routes)
+            db.execute(
+                "UPDATE mirror_state SET source_rev = ?, delivered = 1 "
+                "WHERE id = 1", (revision,))
+
+    def _apply_change(self, revision, changes):
+        """Apply one source batch atomically, preserving its key ordering."""
+        pool_writes = []
+        pool_deletes = []
+        route_writes = []
+        route_deletes = []
+        for key, value in changes:
+            if key.startswith(RevisionStore.POOL_PREFIX):
+                if value is None:
+                    pool_deletes.append(key[len(RevisionStore.POOL_PREFIX):])
+                else:
+                    name, capacity = RevisionStore._parse_pool(key, value)
+                    pool_writes.append((name, capacity))
+            else:
+                name = key[len(RevisionStore.ROUTE_PREFIX):]
+                if value is None:
+                    route_deletes.append(name)
+                else:
+                    name, target, fallbacks = RevisionStore._parse_route(key, value)
+                    route_writes.append(
+                        (name, target, json.dumps(fallbacks,
+                                                  separators=(",", ":"))))
+        with self._transaction(write=True) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO pool_config(name, capacity) VALUES (?, ?)",
+                pool_writes)
+            db.executemany("DELETE FROM pool_config WHERE name = ?",
+                           ((name,) for name in pool_deletes))
+            db.executemany(
+                "INSERT OR REPLACE INTO route_config(name, target, fallbacks) "
+                "VALUES (?, ?, ?)", route_writes)
+            db.executemany("DELETE FROM route_config WHERE name = ?",
+                           ((name,) for name in route_deletes))
+            db.execute(
+                "UPDATE mirror_state SET source_rev = ?, delivered = 1 "
+                "WHERE id = 1", (revision,))
+
+    def read(self):
+        """Return the last delivered config, or None before the first delivery."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT source_rev, delivered FROM mirror_state WHERE id = 1"
+            ).fetchone()
+            if row is None or not row[1]:
+                return None
+            revision = row[0]
+            pools = {name: capacity for name, capacity in db.execute(
+                "SELECT name, capacity FROM pool_config ORDER BY name")}
+            routes = {
+                name: {"target": target,
+                       "fallbacks": json.loads(fallbacks)}
+                for name, target, fallbacks in db.execute(
+                    "SELECT name, target, fallbacks FROM route_config "
+                    "ORDER BY name")}
+            return (revision, pools, routes)

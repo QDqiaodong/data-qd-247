@@ -195,6 +195,34 @@ with TemporaryDirectory() as tmp:
 
 运行输出会显示：首次退役因 `b` 满员、`r2` 无处可去而抛 `NoRetirementPlan`；扩容后有解，但固定视图钉住的旧版本让提交超出 12 行额度，抛 `HistoryFull`；关闭视图后同一调用提交为修订 3，最终 `r1→c`、`r2→b`（逐条贪心会抢走 `r2` 唯一的 `b`，直接选 `d` 则违背偏好顺序）。
 
+## 受管配置的独立镜像交付
+
+网关有一台独立进程，只能打开本机的镜像 SQLite 文件，不能读配置源库。`RouteMirror(path)` 打开或创建这个专用镜像库；它的 `read()` 从不访问源库：首次交付前返回 `None`，之后返回 `(source_revision, pools, routes)`，其中 `pools` 是池名到整数容量的字典，`routes` 是路由名到 `{"target", "fallbacks"}`（备用有序）的字典。一次读取中的水位、池和路由来自同一次已提交交付。镜像只收字面前缀 `alloc/pool/`、`alloc/route/` 下的可见配置，`alloc/meta` 这类键不会过去。
+
+```python
+mirror = RouteMirror(mirror_path)           # 独立、专用的镜像文件
+S = source.prepare_route_mirror(mirror)     # 登记确定的起点修订 S，登记不产生配置修订
+source.sync_route_mirror(mirror)            # ("snapshot", S)：先交付 S 的完整受管配置
+source.sync_route_mirror(mirror)            # ("change", rev)：之后逐个交付受管提交
+source.sync_route_mirror(mirror)            # 追平时返回 None
+```
+
+登记与前置条件：
+
+- `prepare_route_mirror(mirror)` 要求源库**同时**启用受管路由（`enable_route_integrity()`）和历史额度，缺任一项抛 `RuntimeError`；参数不是 `RouteMirror` 抛 `ValueError`。返回登记时的源修订 `S`。
+- 一个源库只服务一个目标文件，一个镜像文件也只接受一个源：源已绑定后再登记别的目标抛 `ValueError`；目标已带有另一个源的绑定时再登记也抛 `ValueError`。两个文件重开后对**同一对**再次登记返回原来的 `S`，进度不重置。
+- 登记与某次普通写入或退役的先后是明确的：源提交要么落在起始切面内（进首次快照），要么作为 `S` 之后的后续提交，不会两边落空。起始切面在快照确认前跨重开与 `compact()` 物理保留，但**不额外占用**逻辑历史额度（最多多留这一份切面所需的受管数据，仍受 32 池、128 路由等现有上限约束）；已有视图与普通订阅照旧计费。
+
+推进、确认与停机：
+
+- `sync_route_mirror(mirror)` 每次处理一个交付单位：初始化返回 `("snapshot", S)`，之后按源修订升序返回 `("change", revision)`，跳过不涉及受管键的提交，追平返回 `None`；未登记抛 `RuntimeError`，目标不匹配抛 `ValueError`。
+- 只要某次提交写了受管键就必须交付，即使值与原来相同、或删除的是从未存在的键；镜像按**事件**重放，不会用源的当前值代替当时的事件。普通 `apply()` 与 `retire_pools()` 同一批次里的受管增、改、删在目标一次生效，目标与备用顺序按该次写入保留。
+- 交付是两步：先在镜像文件持久提交，再在源库确认。目标提交前源端不动，所以目标写入失败或停机不会产生半个镜像交付；目标已落盘而源确认未完成时停机，重开后下一次 `sync_route_mirror` 只补这一项确认并返回**同一个** `(kind, revision)`，不会再次发布、不会改变已交付内容，也不会代替任何普通订阅确认。只有确认真正完成后，后续 `compact()` 或源写入才能回收仅为该镜像保留的版本。
+- 镜像尚未确认的受管版本进入源库原有的历史保留并集，沿用每个 `(key, revision)` 只算一次的规则，也不能被普通订阅的确认越过。因此镜像积压会形成反压：新的受管写入可能抛 `HistoryFull`，把镜像推进到追平后同一批次即可重试成功。
+- 可选回调 `checkpoint(phase, kind, revision)` 用于本地验收停机点：一次新交付在目标持久提交前回调 `phase="before_commit"`，目标持久提交后、源确认前回调 `phase="after_commit"`；回调抛出的异常原样传播。前一个停止点后重开仍读到上一项完整交付（或 `None`），后一个停止点后重开读到刚交付的完整配置。补确认与空轮询都不会再次调用回调。
+
+下面的脚本 `example_mirror.py` 可直接运行（`python3 example_mirror.py`），覆盖登记起点、重开后继续交付，以及镜像积压时源写入被 `HistoryFull` 拒绝、追平后恢复的完整过程。
+
 ## 遇到 HistoryFull 怎么办
 
 `HistoryFull` 表示“本次写入没有生效”：修订号、历史、视图和订阅都保持写入前的状态。调用方不应假设写入已成功，而应让某条保留义务解除后重试同一批次：通常是让索引消费并确认更早的提交，或关闭已经不再需要的旧视图。下面的脚本 `example_retry.py` 可直接运行（`python3 example_retry.py`），演示先在额度内写满、被拒、索引确认后重试成功。
@@ -243,9 +271,10 @@ python3 demo.py
 python3 example_retry.py
 python3 example_deploy.py
 python3 example_retire.py
+python3 example_mirror.py
 ```
 
-可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化；`tests/test_route_integrity.py` 跑通“启用前后、单批交换与单迁拒绝”和“两池退役：无解、额度不足、释放视图后落位”两个验收场景，并打印拒绝原因、成功修订与实际路由安排。
+可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化；`tests/test_route_integrity.py` 跑通“启用前后、单批交换与单迁拒绝”和“两池退役：无解、额度不足、释放视图后落位”两个验收场景，并打印拒绝原因、成功修订与实际路由安排；`tests/test_route_mirror.py` 按登记起点、两个停止点中断重开、积压反压与按序追平跑通镜像交付验收并打印每次停机后读到的状态，`tests/test_route_mirror_rules.py` 覆盖登记前置、双向绑定、保留并集、两阶段确认与并发只读。
 
 ## 设计取舍
 
