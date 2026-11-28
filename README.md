@@ -118,6 +118,83 @@ with TemporaryDirectory() as tmp:
 
 运行输出会显示：未投用时 `read_active()` 是 `("not_active", None, None)`；投用后取得产物；新增 canary 键后变为 `("stale", 1, None)` 且不返回旧 payload；重新构建的候选 2 经预览、显式投用后运行方才拿到新产物；旧候选再投用被 `StaleCandidate` 拒绝。
 
+## 受管池配置与原子退役
+
+网关的池与路由配置可以交给库保证引用完整。`enable_route_integrity()` 按库启用，成功返回 `None`；设置存在库里，重开进程与启用前创建的实例都遵守，同库重复启用是无副作用的成功。首次启用会检查当前可见的受管配置，不合法抛 `InvalidAllocation` 且库保持未启用；启用本身不产生配置修订。未启用的库行为完全不变，`apply()` 仍接受任意合法键值。
+
+启用后两个键前缀按字面受管（`alloc/pool`、`alloc/poolx/...` 这类都不算）：
+
+- `alloc/pool/<name>`：池。值是 1–128 的十进制 ASCII 容量，不带符号、空格或前导零。
+- `alloc/route/<name>`：路由。值是 UTF-8 JSON 对象，恰好包含 `target`（当前池名）与 `fallbacks`（按偏好排序的 0–8 个不同池名）各一次。备用名可以当前不存在，也可以就是当前池。
+
+池名与路由名都匹配 `[a-z][a-z0-9-]{0,31}`；同一时刻最多 32 个可见池、128 条可见路由。只有当前目标占容量，每条路由占一个位置。`None` 仍是删除，只有可见项参与检查；其他键沿用原有字节值规则。普通 `apply()` 按**整批提交后**的配置检查：既计入本批未改动的路由，也允许交换两条路由的目标这类只有最终状态才合法的批次。非法名称、非法值、数量超限、悬空目标、池超载都抛 `InvalidAllocation`，拒绝不留任何改动、不消耗修订号、不产生订阅事件；业务检查通过后仍须满足已有的历史额度（`HistoryFull`），参数格式与批大小问题仍是原有的 `ValueError`。
+
+`retire_pools(names)` 把 1–8 个不同池名（列表或元组）作为一个集合原子退役，成功返回提交修订号：
+
+- 参数非法抛 `ValueError`，功能未启用抛 `RuntimeError`，任一指定池当前不存在抛 `InvalidAllocation`。
+- 目标落在退役集合内的路由都必须迁移，每条只能选其备用列表中仍存在且不在退役集合内的池；一座池分给迁移路由的位置不超过它扣除未迁移路由后的余量，其余路由的原值与占用保持原样。
+- 先要求全部待迁移路由都能落位，否则抛 `NoRetirementPlan`；可行时按路由键升序比较备用下标向量，取字典序最小的一组（不是下标之和最小）。
+- 成功时在同一修订删除这些池并改写迁移路由的 `target`（备用列表与值的 JSON 语义不变），没有路由要迁移也照常提交删除；检查、迁移与删除对其他实例是一个不可拆分的普通配置修订，与普通写入并发时等价于某个串行顺序。订阅在同一修订看到整批变更，固定视图保留旧值。能求出安排但历史额度容不下这次提交时抛 `HistoryFull`；任何拒绝都不留配置改动、订阅事件，也不占修订号。
+
+维护者要把 `NoRetirementPlan` 与 `HistoryFull` 分开处理：前者说明备用列表与余量容不下所有待迁移路由，应调整容量、备用列表或退役集合；后者说明安排存在、只是保留义务（固定视图、未确认订阅）占着历史额度，解除后原样重试同一调用即可。下面的脚本 `example_retire.py` 可直接运行（`python3 example_retire.py`），演示两种拒绝与最终落位。
+
+```python
+#!/usr/bin/env python3
+"""Retire pools atomically; tell 'no feasible plan' apart from 'history full'."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from revision_store import HistoryFull, NoRetirementPlan, RevisionStore
+
+
+def route(target, fallbacks=()):
+    return json.dumps({"target": target, "fallbacks": list(fallbacks)},
+                      separators=(",", ":")).encode("utf-8")
+
+
+def current_targets(store, names):
+    keys = ["alloc/route/" + name for name in names]
+    return {key: json.loads(value)["target"]
+            for key, value in store.read_many(keys).items()}
+
+
+with TemporaryDirectory() as tmp:
+    store = RevisionStore(Path(tmp) / "store.db")
+    store.enable_route_integrity()
+    store.apply({
+        "alloc/pool/a": b"1", "alloc/pool/e": b"1", "alloc/pool/b": b"1",
+        "alloc/pool/c": b"1", "alloc/pool/d": b"1",
+        "alloc/route/r1": route("a", ["e", "b", "c", "d"]),
+        "alloc/route/r2": route("e", ["b"]),
+        "alloc/route/r3": route("b"),           # 未迁移路由，占着 b 唯一的位置
+    })
+    store.enable_history_budget(12)
+    view = store.open_view()                    # 固定视图钉住旧版本
+
+    try:
+        store.retire_pools(["a", "e"])
+    except NoRetirementPlan as exc:
+        print("无解（NoRetirementPlan）：", exc)
+        print("  → 备用列表与余量容不下所有待迁移路由；")
+        print("    调整容量、备用列表或退役集合后再重试")
+
+    store.apply({"alloc/pool/b": b"2"})         # 扩容后有解……
+
+    try:
+        store.retire_pools(["a", "e"])
+    except HistoryFull as exc:
+        print("额度不足（HistoryFull）：", exc)
+        print("  → 安排存在，但保留义务（固定视图、未确认订阅）占着历史额度；")
+        print("    解除保留义务后用同一调用重试")
+
+    store.close_view(view)                      # 解除保留义务
+    rev = store.retire_pools(["a", "e"])        # 同一调用重试
+    print("退役提交为修订", rev, "→", current_targets(store, ["r1", "r2", "r3"]))
+```
+
+运行输出会显示：首次退役因 `b` 满员、`r2` 无处可去而抛 `NoRetirementPlan`；扩容后有解，但固定视图钉住的旧版本让提交超出 12 行额度，抛 `HistoryFull`；关闭视图后同一调用提交为修订 3，最终 `r1→c`、`r2→b`（逐条贪心会抢走 `r2` 唯一的 `b`，直接选 `d` 则违背偏好顺序）。
+
 ## 遇到 HistoryFull 怎么办
 
 `HistoryFull` 表示“本次写入没有生效”：修订号、历史、视图和订阅都保持写入前的状态。调用方不应假设写入已成功，而应让某条保留义务解除后重试同一批次：通常是让索引消费并确认更早的提交，或关闭已经不再需要的旧视图。下面的脚本 `example_retry.py` 可直接运行（`python3 example_retry.py`），演示先在额度内写满、被拒、索引确认后重试成功。
@@ -165,9 +242,10 @@ python3 -m unittest discover -s tests -v
 python3 demo.py
 python3 example_retry.py
 python3 example_deploy.py
+python3 example_retire.py
 ```
 
-可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化。
+可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化；`tests/test_route_integrity.py` 跑通“启用前后、单批交换与单迁拒绝”和“两池退役：无解、额度不足、释放视图后落位”两个验收场景，并打印拒绝原因、成功修订与实际路由安排。
 
 ## 设计取舍
 

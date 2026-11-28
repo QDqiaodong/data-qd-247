@@ -12,8 +12,17 @@ and saves it as a candidate bound to exactly those observations.  A deployer
 explicitly activates a candidate for the single live slot, and only while the
 current config still matches every recorded observation does ``read_active``
 hand the payload to the running process.
+
+An opt-in managed layer covers gateway pool/route config: once
+``enable_route_integrity()`` is switched on for a database, the visible keys
+under the literal prefixes ``alloc/pool/`` and ``alloc/route/`` must always
+form a valid allocation (pool capacities 1-128, route targets never dangling,
+no pool over capacity), and ``retire_pools()`` atomically retires a set of
+pools while migrating every affected route to a fallback pool.
 """
 
+import json
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 
@@ -38,6 +47,18 @@ class StaleCandidate(Exception):
     pass
 
 
+class InvalidAllocation(Exception):
+    pass
+
+
+class NoRetirementPlan(Exception):
+    pass
+
+
+class _JsonObject(list):
+    """Distinguishes JSON objects from JSON arrays when parsing pairs."""
+
+
 class RevisionStore:
     MAX_HISTORY = 65536
     MAX_FEEDS = 16
@@ -50,6 +71,15 @@ class RevisionStore:
     MAX_SCAN_KEYS = 256
     MAX_OBSERVATION_BYTES = 1 << 20
     MAX_PAYLOAD_BYTES = 1 << 20
+    MAX_POOLS = 32
+    MAX_ROUTES = 128
+    MAX_FALLBACKS = 8
+    MAX_RETIREES = 8
+    MAX_POOL_CAPACITY = 128
+    POOL_PREFIX = "alloc/pool/"
+    ROUTE_PREFIX = "alloc/route/"
+    _NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+    _CAPACITY_RE = re.compile(r"[1-9][0-9]*")
 
     def __init__(self, path):
         self.path = path
@@ -246,6 +276,257 @@ class RevisionStore:
             return None
 
     # ------------------------------------------------------------------
+    # managed pool/route allocation
+
+    @staticmethod
+    def _integrity_enabled(db):
+        return db.execute(
+            "SELECT 1 FROM config WHERE name = 'route_integrity'").fetchone() is not None
+
+    @classmethod
+    def _parse_pool(cls, key, value):
+        """Return (name, capacity) for a visible pool row, or raise."""
+        name = key[len(cls.POOL_PREFIX):]
+        if cls._NAME_RE.fullmatch(name) is None:
+            raise InvalidAllocation("invalid pool name in key %r" % key)
+        try:
+            text = value.decode("ascii")
+        except UnicodeDecodeError:
+            raise InvalidAllocation("pool %r capacity must be decimal ASCII" % name)
+        if cls._CAPACITY_RE.fullmatch(text) is None \
+                or int(text) > cls.MAX_POOL_CAPACITY:
+            raise InvalidAllocation(
+                "pool %r capacity must be 1-%d, decimal ASCII without sign, "
+                "spaces or leading zeros" % (name, cls.MAX_POOL_CAPACITY))
+        return name, int(text)
+
+    @classmethod
+    def _parse_route(cls, key, value):
+        """Return (name, target, fallbacks) for a visible route row, or raise."""
+        name = key[len(cls.ROUTE_PREFIX):]
+        if cls._NAME_RE.fullmatch(name) is None:
+            raise InvalidAllocation("invalid route name in key %r" % key)
+        try:
+            doc = json.loads(value.decode("utf-8"), object_pairs_hook=_JsonObject)
+        except ValueError:
+            raise InvalidAllocation(
+                "route %r value must be a UTF-8 JSON object" % name)
+        if not isinstance(doc, _JsonObject):
+            raise InvalidAllocation("route %r value must be a JSON object" % name)
+        fields = [field for field, _ in doc]
+        if len(doc) != 2 or fields.count("target") != 1 \
+                or fields.count("fallbacks") != 1:
+            raise InvalidAllocation(
+                "route %r must contain exactly 'target' and 'fallbacks', "
+                "each appearing once" % name)
+        doc = dict(doc)
+        target, fallbacks = doc["target"], doc["fallbacks"]
+        if not isinstance(target, str) or cls._NAME_RE.fullmatch(target) is None:
+            raise InvalidAllocation("route %r target must be a pool name" % name)
+        if type(fallbacks) is not list or len(fallbacks) > cls.MAX_FALLBACKS \
+                or any(not isinstance(pool, str)
+                       or cls._NAME_RE.fullmatch(pool) is None
+                       for pool in fallbacks) \
+                or len(set(fallbacks)) != len(fallbacks):
+            raise InvalidAllocation(
+                "route %r fallbacks must be 0-%d distinct pool names"
+                % (name, cls.MAX_FALLBACKS))
+        return name, target, fallbacks
+
+    @classmethod
+    def _validate_alloc_config(cls, pools, routes):
+        """Check one visible managed config given as {key: bytes} mappings."""
+        if len(pools) > cls.MAX_POOLS:
+            raise InvalidAllocation("at most %d visible pools" % cls.MAX_POOLS)
+        if len(routes) > cls.MAX_ROUTES:
+            raise InvalidAllocation("at most %d visible routes" % cls.MAX_ROUTES)
+        capacities = {}
+        for key, value in pools.items():
+            name, capacity = cls._parse_pool(key, value)
+            capacities[name] = capacity
+        occupancy = dict.fromkeys(capacities, 0)
+        for key, value in routes.items():
+            name, target, _ = cls._parse_route(key, value)
+            if target not in capacities:
+                raise InvalidAllocation(
+                    "route %r targets missing pool %r" % (name, target))
+            occupancy[target] += 1
+        for pool, used in occupancy.items():
+            if used > capacities[pool]:
+                raise InvalidAllocation(
+                    "pool %r capacity %d is exceeded by %d routes"
+                    % (pool, capacities[pool], used))
+
+    def _check_alloc_batch(self, db, rows):
+        """Validate the post-commit managed config when a batch touches it."""
+        if not any(key.startswith(self.POOL_PREFIX)
+                   or key.startswith(self.ROUTE_PREFIX) for key, _ in rows):
+            return
+        now = self._revision(db)
+        pools = self._visible_members(db, self.POOL_PREFIX, now)
+        routes = self._visible_members(db, self.ROUTE_PREFIX, now)
+        for key, value in rows:
+            if key.startswith(self.POOL_PREFIX):
+                section = pools
+            elif key.startswith(self.ROUTE_PREFIX):
+                section = routes
+            else:
+                continue
+            if value is None:
+                section.pop(key, None)
+            else:
+                section[key] = value
+        self._validate_alloc_config(pools, routes)
+
+    def enable_route_integrity(self):
+        """Enable managed pool/route integrity for this database; return None.
+
+        The setting is persisted, so reopened and already existing instances
+        obey it.  Re-enabling the same database is an idempotent success.
+        The first enable validates the currently visible managed config; an
+        invalid config raises InvalidAllocation and the store stays disabled.
+        Enabling never produces a config revision.
+        """
+        with self._transaction(write=True) as db:
+            if self._integrity_enabled(db):
+                return None
+            now = self._revision(db)
+            self._validate_alloc_config(
+                self._visible_members(db, self.POOL_PREFIX, now),
+                self._visible_members(db, self.ROUTE_PREFIX, now))
+            db.execute("INSERT INTO config(name, value) "
+                       "VALUES ('route_integrity', 1)")
+            return None
+
+    @staticmethod
+    def _assignable(rkeys, allowed, capacity):
+        """True when every route can take one slot from one of its pools."""
+        occupants = {pool: [] for pool in capacity}
+
+        def place(route, seen):
+            for pool in allowed[route]:
+                if pool in seen:
+                    continue
+                seen.add(pool)
+                if len(occupants[pool]) < capacity[pool]:
+                    occupants[pool].append(route)
+                    return True
+                for other in list(occupants[pool]):
+                    occupants[pool].remove(other)
+                    if place(other, seen):
+                        occupants[pool].append(route)
+                        return True
+                    occupants[pool].append(other)
+            return False
+
+        return all(place(route, set()) for route in rkeys)
+
+    @classmethod
+    def _plan_migration(cls, migrating, survivors, remaining):
+        """Assign each migrating route a surviving fallback pool.
+
+        ``migrating`` maps route key to its fallback list, ``remaining`` maps
+        each surviving pool to its free slots.  Among the feasible results
+        the fallback-index vector (routes ordered by key) is lexicographically
+        minimal.  Raises NoRetirementPlan when not all routes can be placed.
+        """
+        if not migrating:
+            return {}
+        order = sorted(migrating)
+        allowed = {key: [pool for pool in migrating[key] if pool in survivors]
+                   for key in order}
+        if not cls._assignable(order, allowed, remaining):
+            raise NoRetirementPlan(
+                "no feasible fallback assignment for routes: %s"
+                % ", ".join(order))
+        plan = {}
+        left = dict(remaining)
+        for index, key in enumerate(order):
+            for pool in allowed[key]:           # fallback preference order
+                if left[pool] <= 0:
+                    continue
+                left[pool] -= 1
+                if cls._assignable(order[index + 1:], allowed, left):
+                    plan[key] = pool
+                    break
+                left[pool] += 1
+            else:                               # unreachable after the pre-check
+                raise NoRetirementPlan(
+                    "no feasible fallback assignment for routes: %s"
+                    % ", ".join(order))
+        return plan
+
+    def retire_pools(self, names):
+        """Atomically retire 1-8 pools and migrate their routes to fallbacks.
+
+        The whole operation is judged against the committed state at entry
+        and commits as one ordinary revision: the named pools are deleted and
+        every route whose target was retired is rewritten to a fallback pool
+        that still exists and is not being retired, within the free capacity
+        left by unmigrated routes.  Returns the committed revision.
+
+        Raises ValueError for a malformed argument, RuntimeError when route
+        integrity is not enabled, InvalidAllocation when a named pool does
+        not exist, NoRetirementPlan when the routes cannot all be placed,
+        and HistoryFull when a feasible commit does not fit the history
+        budget.  Rejections leave no writes, events or consumed revisions.
+        """
+        if not isinstance(names, (list, tuple)):
+            raise ValueError("expected a list or tuple of %d-%d distinct pool "
+                             "names" % (1, self.MAX_RETIREES))
+        names = list(names)
+        if not 1 <= len(names) <= self.MAX_RETIREES \
+                or any(not isinstance(name, str)
+                       or self._NAME_RE.fullmatch(name) is None for name in names) \
+                or len(set(names)) != len(names):
+            raise ValueError("expected a list or tuple of %d-%d distinct pool "
+                             "names" % (1, self.MAX_RETIREES))
+        with self._transaction(write=True) as db:
+            if not self._integrity_enabled(db):
+                raise RuntimeError("route integrity is not enabled")
+            now = self._revision(db)
+            pools = {}
+            for key, value in self._visible_members(db, self.POOL_PREFIX, now).items():
+                name, capacity = self._parse_pool(key, value)
+                pools[name] = capacity
+            routes = {}
+            for key, value in self._visible_members(db, self.ROUTE_PREFIX, now).items():
+                _, target, fallbacks = self._parse_route(key, value)
+                routes[key] = (target, fallbacks)
+            retiring = set(names)
+            for name in names:
+                if name not in pools:
+                    raise InvalidAllocation("pool %r does not exist" % name)
+            survivors = {name: capacity for name, capacity in pools.items()
+                         if name not in retiring}
+            migrating = {key: fallbacks for key, (target, fallbacks)
+                         in routes.items() if target in retiring}
+            used = {}
+            for target, _ in routes.values():
+                if target not in retiring:
+                    used[target] = used.get(target, 0) + 1
+            remaining = {name: capacity - used.get(name, 0)
+                         for name, capacity in survivors.items()}
+            plan = self._plan_migration(migrating, survivors, remaining)
+            changes = [(self.POOL_PREFIX + name, None) for name in names]
+            for key in sorted(plan):
+                _, fallbacks = routes[key]
+                doc = json.dumps({"target": plan[key], "fallbacks": fallbacks},
+                                 separators=(",", ":"))
+                changes.append((key, doc.encode("utf-8")))
+            rev = now + 1
+            db.executemany("INSERT INTO history VALUES (?, ?, ?)",
+                           ((key, rev, value) for key, value in changes))
+            limit = self._budget_limit(db)
+            if limit is not None:
+                # Judge the post-commit state, including events produced here.
+                if self._required_count(db) > limit:
+                    raise HistoryFull("history budget cannot hold this retirement")
+                self._reclaim(db)
+            db.execute("UPDATE clock SET rev = ? WHERE id = 1", (rev,))
+            return rev
+
+    # ------------------------------------------------------------------
     # writes, reads, views, maintenance
 
     def apply(self, changes):
@@ -260,6 +541,8 @@ class RevisionStore:
             limit = self._budget_limit(db)
             if limit is not None and len(rows) > self.MAX_BATCH_KEYS:
                 raise ValueError("a batch may contain at most %d keys" % self.MAX_BATCH_KEYS)
+            if self._integrity_enabled(db):
+                self._check_alloc_batch(db, rows)
             rev = self._revision(db) + 1
             db.executemany("INSERT INTO history VALUES (?, ?, ?)",
                            ((key, rev, val) for key, val in rows))
