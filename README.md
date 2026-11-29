@@ -223,6 +223,31 @@ source.sync_route_mirror(mirror)            # 追平时返回 None
 
 下面的脚本 `example_mirror.py` 可直接运行（`python3 example_mirror.py`），覆盖登记起点、重开后继续交付，以及镜像积压时源写入被 `HistoryFull` 拒绝、追平后恢复的完整过程。
 
+## 双分片跨片发布与失联继续
+
+网关的 `east`、`west` 各持一个独立 SQLite 配置库（各自的键值历史、受管池与路由、修订号、固定视图、前缀订阅和历史额度），可能独立失联。`ShardPair(control_path, east_path, west_path, *, shared_limit)` 用一个**新的控制文件**把两个既有分片登记成一对：登记后两片的业务读写都经 `pair.shard("east")` / `pair.shard("west")` 返回的句柄完成，独立使用的 `RevisionStore` 接口完全不变。
+
+- 首次登记要求两个分片都是**不同的既有文件**，且都已启用受管路由（`enable_route_integrity()`）与历史额度（`enable_history_budget()`），否则抛 `ValueError`；缺失的文件不会被自动创建，重开时该分片抛 `ShardUnavailable`（其 `shard` 为 `"east"` 或 `"west"`），文件放回原路径后即恢复。控制文件路径、两个分片路径与 `shared_limit`（1–128 的整数，不含布尔值）都与首次登记绑定，重开参数不符抛 `ValueError`。
+- 控制文件只保存两片身份、`shared` 池占位计数和跨片批次决定，**不保存任何可代替失联分片回答业务请求的配置或历史副本**；每片的配置、历史载荷、视图、订阅仍只在自己的文件里，已有视图和订阅凭据重开后继续有效。
+- 两片各自的池容量与 `alloc/pool/shared` 之外的占用按原规则独立管理；若某条路由当前 `target` 是字面池名 `shared`，它另占一个**两片共用**额度位（备用列表里出现 `shared` 不占位，失联也不释放空位）。登记时核对实际配置的合计占用，普通写入与跨片批次都须满足；超限抛 `SharedCapacity`，其 `limit` 等于登记的共用额度。
+- 句柄提供 `apply`、`read_many`、`open_view`、`close_view`、`subscribe`、`poll`、`ack_feed`、`close_feed`、`compact`，参数与返回值沿用 `RevisionStore`。健康分片的单片调用在另一片失联时照常完成，且不访问另一片。
+
+### 跨片发布 `apply_cross`
+
+`pair.apply_cross(batch_id, east_changes, west_changes, *, checkpoint=None)` 接受两个**非空**变更映射，值与删除语义（`None`）沿用 `apply`：每片最多 16 个键、单键至多 256 个 UTF-8 字节、每片键值合计至多 64 KiB；`batch_id` 是 1–64 个 ASCII 字母、数字、`-`、`_`。每片仍按整批提交后的完整受管配置判断（含未改动的路由）。
+
+- 每对分片至多一个**未决定**批次：再提交新 ID 抛 `BatchBusy`，其 `batch_id` 是占用者。最多保留 64 个已提交批次的重放凭据，满后新 ID 抛 `OverflowError`，旧请求仍可重放。相同 ID + 相同键值映射（字典顺序无关）继续或取回原结果；已准备/已提交的 ID 换内容抛 `ValueError`。新批次在配置、额度或共用容量检查失败时**不占用 ID**，不产生任何修订或订阅事件。
+- 两阶段持久化：两片都完成持久**准备**前进程退出，局部暂存无发布效力，重开后不占 ID、不限制普通单片操作，同一批次可重新校验；两片都准备好后数据仍不可见，进程在决定前退出则重开保留该已准备批次，此时若有分片失联，同一请求抛 `ShardUnavailable`，恢复后继续。决定持久生效后两片属于同一次发布，成功返回 `(east_revision, west_revision)`，各片采用自己的下一个实际修订（两数可以不同）。
+- 已提交的相同请求即使一片失联也返回原修订，**不新增修订或事件**，也不再调用回调。开始新批次前两片都须可达，之前已决定的结果计入新批次校验。`pair.read_pair(east_keys, west_keys)` 用同一次逻辑切面读两片（每片 1–256 键），任一片不可达则整次抛 `ShardUnavailable`，绝不返回半份结果。
+
+### 准备态对普通操作的保护
+
+批次已准备、尚无决定时，健康分片仍受理与**两种结局都相容**的普通操作。判定顺序固定：先按当前已发布状态跑原有检查与共用额度判断；当前合法后，再检查该操作会不会（1）碰到本批在本片修改的键 → `PendingConflict("key")`；（2）让批次发布时通不过整批受管配置检查 → `PendingConflict("integrity")`；（3）让“先本地提交、再发布批次”所需的历史版本并集超出本片额度 → `PendingConflict("history")`；（4）用掉批次发布需要的共用空位 → `SharedCapacity`。同时违反多项按 `key`、`integrity`、`history`、`shared` 的顺序报告，拒绝无副作用。新增固定视图同样过这套判断（它可能把可替换版本变成必须保留的锚点）；订阅确认、关闭和 `compact()` 继续按本片原契约工作。每片准备态至多额外存一份该批变更，暂存不计入已发布历史，批次本身不能靠额外历史额度才能发布。
+
+### 检查点与中断恢复
+
+`checkpoint(phase)` 用于验收停机：一次新发布在完整准备已持久、仍未决定时回调 `phase="prepared"`；在决定持久生效后、向调用方返回成功前回调 `phase="committed"`。回调抛出的异常原样传出；继续已有准备不重复通知 `prepared`，查询已提交结果不再次调用回调。测试可直接终止停在回调里的进程，重开后按上面的两阶段规则自愈。下面的脚本 `example_shard_pair.py` 可直接运行（`python3 example_shard_pair.py`），覆盖正常发布与幂等重放、准备态本地受理与四类拒绝、分片暂时失联以及“已提交但未收到结果”的继续。
+
 ## 遇到 HistoryFull 怎么办
 
 `HistoryFull` 表示“本次写入没有生效”：修订号、历史、视图和订阅都保持写入前的状态。调用方不应假设写入已成功，而应让某条保留义务解除后重试同一批次：通常是让索引消费并确认更早的提交，或关闭已经不再需要的旧视图。下面的脚本 `example_retry.py` 可直接运行（`python3 example_retry.py`），演示先在额度内写满、被拒、索引确认后重试成功。
@@ -272,9 +297,10 @@ python3 example_retry.py
 python3 example_deploy.py
 python3 example_retire.py
 python3 example_mirror.py
+python3 example_shard_pair.py
 ```
 
-可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化；`tests/test_route_integrity.py` 跑通“启用前后、单批交换与单迁拒绝”和“两池退役：无解、额度不足、释放视图后落位”两个验收场景，并打印拒绝原因、成功修订与实际路由安排；`tests/test_route_mirror.py` 按登记起点、两个停止点中断重开、积压反压与按序追平跑通镜像交付验收并打印每次停机后读到的状态，`tests/test_route_mirror_rules.py` 覆盖登记前置、双向绑定、保留并集、两阶段确认与并发只读。
+可核对：重开后旧视图读 blue、当前读 green，首次回收 0；释放后回收 1，旧凭据失效。`tests/test_acceptance.py` 用公开接口跑通“停住的索引与继续写入”和“两个写入方争最后一个名额”两个场景，并打印实际观察；`tests/test_candidates.py` 跑通路由编译的“构建、试跑、投用”场景，打印实际观察到的构建输入、预览和运行状态变化；`tests/test_route_integrity.py` 跑通“启用前后、单批交换与单迁拒绝”和“两池退役：无解、额度不足、释放视图后落位”两个验收场景，并打印拒绝原因、成功修订与实际路由安排；`tests/test_route_mirror.py` 按登记起点、两个停止点中断重开、积压反压与按序追平跑通镜像交付验收并打印每次停机后读到的状态，`tests/test_route_mirror_rules.py` 覆盖登记前置、双向绑定、保留并集、两阶段确认与并发只读；`tests/test_shard_pair.py` 用临时 SQLite、进程间哨兵同步和真实文件不可达，跑通双分片跨片发布的准备态本地受理、SIGKILL 中断重开、失联期健康分片继续、已提交重放与额度回收，并打印实际读值、拒绝原因和订阅修订。
 
 ## 设计取舍
 

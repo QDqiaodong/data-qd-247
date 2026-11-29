@@ -27,9 +27,20 @@ two-phase delivery (persist on the target, then acknowledge on the source)
 keeps every delivered revision durable and makes the source retain managed
 history until the mirror has acknowledged it, so a backlogged mirror applies
 ordinary backpressure via ``HistoryFull``.
+
+Finally ``ShardPair`` runs two independent stores (``east`` and ``west``)
+plus a small control file as one deployment unit.  A cross-shard batch is
+durably prepared on both shards before an atomic decision publishes it; the
+control file only keeps identities, the shared-pool occupancy counters and
+batch decisions, never config or history payloads.  Ordinary writes on a
+healthy shard keep working while the other shard is unreachable, provided
+they stay compatible with every possible outcome of an undecided batch.
 """
 
+import base64
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -141,6 +152,12 @@ class RevisionStore:
                     delivered_rev INTEGER NOT NULL,
                     acked_rev INTEGER NOT NULL,
                     committed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS cross_staging (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    batch_id TEXT NOT NULL,
+                    changes BLOB NOT NULL,
+                    commit_rev INTEGER
                 );
                 COMMIT;
             """)
@@ -622,6 +639,31 @@ class RevisionStore:
     # ------------------------------------------------------------------
     # writes, reads, views, maintenance
 
+    def _commit_apply(self, db, rows):
+        """Validate and commit one already-shape-checked batch inside ``db``.
+
+        This is the in-transaction core shared by :meth:`apply` and by the
+        shard-pair two-phase machinery: managed integrity, the history budget
+        (with immediate reclamation) and the clock advance are exactly the
+        rules an ordinary write would run.  Raising rolls the caller's
+        transaction (or savepoint) back without consuming a revision.
+        """
+        limit = self._budget_limit(db)
+        if limit is not None and len(rows) > self.MAX_BATCH_KEYS:
+            raise ValueError("a batch may contain at most %d keys" % self.MAX_BATCH_KEYS)
+        if self._integrity_enabled(db):
+            self._check_alloc_batch(db, rows)
+        rev = self._revision(db) + 1
+        db.executemany("INSERT INTO history VALUES (?, ?, ?)",
+                       ((key, rev, val) for key, val in rows))
+        if limit is not None:
+            # Judge the post-commit state, including events produced here.
+            if self._required_count(db) > limit:
+                raise HistoryFull("history budget cannot hold this write")
+            self._reclaim(db)
+        db.execute("UPDATE clock SET rev = ? WHERE id = 1", (rev,))
+        return rev
+
     def apply(self, changes):
         """Commit a nonempty batch at one revision; None represents deletion."""
         rows = tuple(changes.items())
@@ -631,21 +673,7 @@ class RevisionStore:
         ):
             raise ValueError("expected nonempty string keys and byte values or tombstones")
         with self._transaction(write=True) as db:
-            limit = self._budget_limit(db)
-            if limit is not None and len(rows) > self.MAX_BATCH_KEYS:
-                raise ValueError("a batch may contain at most %d keys" % self.MAX_BATCH_KEYS)
-            if self._integrity_enabled(db):
-                self._check_alloc_batch(db, rows)
-            rev = self._revision(db) + 1
-            db.executemany("INSERT INTO history VALUES (?, ?, ?)",
-                           ((key, rev, val) for key, val in rows))
-            if limit is not None:
-                # Judge the post-commit state, including events produced here.
-                if self._required_count(db) > limit:
-                    raise HistoryFull("history budget cannot hold this write")
-                self._reclaim(db)
-            db.execute("UPDATE clock SET rev = ? WHERE id = 1", (rev,))
-            return rev
+            return self._commit_apply(db, rows)
 
     def open_view(self):
         with self._transaction(write=True) as db:
@@ -785,6 +813,11 @@ class RevisionStore:
         db.execute("INSERT INTO store_identity(id, uuid) VALUES (1, ?)",
                    (new_uuid,))
         return new_uuid
+
+    def identity(self):
+        """Return the persistent identity of this database (creating it once)."""
+        with self._transaction(write=True) as db:
+            return self._store_uuid(db)
 
     @staticmethod
     def _managed_rows_at(db, rev):
@@ -1262,3 +1295,899 @@ class RouteMirror:
                     "SELECT name, target, fallbacks FROM route_config "
                     "ORDER BY name")}
             return (revision, pools, routes)
+
+
+
+
+# ----------------------------------------------------------------------
+# shard pairs: cross-shard publish over two independent RevisionStores
+# ----------------------------------------------------------------------
+
+class SharedCapacity(Exception):
+    """A write would make more routes target the shared pool than allowed."""
+
+    def __init__(self, limit):
+        super().__init__("shared pool capacity %d exceeded" % limit)
+        self.limit = limit
+
+
+class ShardUnavailable(Exception):
+    """The named shard's file currently cannot be opened."""
+
+    def __init__(self, shard):
+        super().__init__("shard %r is temporarily unavailable" % shard)
+        self.shard = shard
+
+
+class BatchBusy(Exception):
+    """Another cross-shard batch is still awaiting its final decision."""
+
+    def __init__(self, batch_id):
+        super().__init__("batch %r is still undecided" % batch_id)
+        self.batch_id = batch_id
+
+
+class PendingConflict(Exception):
+    """A local write is legal today but breaks the prepared cross batch."""
+
+    def __init__(self, reason):
+        super().__init__("pending cross batch would break: %s" % reason)
+        self.reason = reason
+
+
+class _ShardHandle:
+    """The public handle returned by :meth:`ShardPair.shard`.
+
+    Every call is served solely from this shard's own file; when the other
+    shard is unavailable it is never touched.  The methods mirror
+    :class:`RevisionStore` exactly, adding only the prepared-batch admission
+    rules for the operations that can disturb one (``apply``/``open_view``).
+    """
+
+    def __init__(self, pair, name):
+        self._pair = pair
+        self._name = name
+
+    def apply(self, changes):
+        return self._pair._local_apply(self._name, changes)
+
+    def read_many(self, keys, *, view=None):
+        return self._pair._shard(self._name).read_many(keys, view=view)
+
+    def open_view(self):
+        return self._pair._local_open_view(self._name)
+
+    def close_view(self, view):
+        return self._pair._shard(self._name).close_view(view)
+
+    def subscribe(self, prefix):
+        return self._pair._shard(self._name).subscribe(prefix)
+
+    def poll(self, feed, max_batches):
+        return self._pair._shard(self._name).poll(feed, max_batches)
+
+    def ack_feed(self, feed, revision):
+        return self._pair._shard(self._name).ack_feed(feed, revision)
+
+    def close_feed(self, feed):
+        return self._pair._shard(self._name).close_feed(feed)
+
+    def compact(self):
+        return self._pair._shard(self._name).compact()
+
+
+class ShardPair:
+    """Two revision shards plus one control file, managed as one unit.
+
+    The control file only records identities, the shared-pool occupancy
+    counters and cross-shard batch decisions.  It never holds configuration or
+    history payloads: an unavailable shard can never be answered from the
+    control file.  Each shard keeps its own key/value history, views, feeds
+    and (while prepared) its single staging copy of the pending batch.
+    """
+
+    SHARDS = ("east", "west")
+    MAX_BATCH_KEYS = 16
+    MAX_KEY_BYTES = 256
+    MAX_BATCH_BYTES = 64 * 1024
+    MAX_BATCH_ID_LEN = 64
+    MAX_REPLAY_CREDENTIALS = 64
+    MAX_READ_KEYS = 256
+    SHARED_POOL = "shared"
+    _BATCH_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+    _ACTIVE_STATES = ("preparing", "prepared", "committing")
+
+    def __init__(self, control_path, east_path, west_path, *, shared_limit):
+        if isinstance(shared_limit, bool) or not isinstance(shared_limit, int) \
+                or not 1 <= shared_limit <= RevisionStore.MAX_POOL_CAPACITY:
+            raise ValueError("shared_limit must be an integer between 1 and %d"
+                             % RevisionStore.MAX_POOL_CAPACITY)
+        paths = [os.fspath(control_path), os.fspath(east_path),
+                 os.fspath(west_path)]
+        if any(not isinstance(p, str) or not p for p in paths):
+            raise ValueError("all three paths must be nonempty path strings")
+        if len(set(os.path.abspath(p) for p in paths)) != 3:
+            raise ValueError("control, east and west paths must be distinct")
+        self.control_path = paths[0]
+        self.paths = {"east": paths[1], "west": paths[2]}
+        self.shared_limit = shared_limit
+        self._stores = {}
+        self._unavailable = set()
+        self._handles = {name: _ShardHandle(self, name) for name in self.SHARDS}
+        self._init_control()
+        self._reconcile_on_open()
+
+    # ------------------------------------------------------------------
+    # storage plumbing
+
+    @contextmanager
+    def _control(self, write=False):
+        with closing(sqlite3.connect(self.control_path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def _init_control(self):
+        parent = os.path.dirname(os.path.abspath(self.control_path))
+        if not os.path.isdir(parent):
+            raise ValueError("control directory does not exist: %s" % parent)
+        fresh = not os.path.exists(self.control_path)
+        with closing(sqlite3.connect(self.control_path, timeout=30)) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS pair_meta (
+                    name TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shard_state (
+                    name TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    shared_count INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS batches (
+                    batch_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    east_hash TEXT NOT NULL,
+                    west_hash TEXT NOT NULL,
+                    east_delta INTEGER NOT NULL,
+                    west_delta INTEGER NOT NULL,
+                    east_rev INTEGER,
+                    west_rev INTEGER
+                );
+            """)
+            if fresh:
+                db.execute("INSERT INTO pair_meta(name, value) VALUES (?, ?)",
+                           ("shared_limit", str(self.shared_limit)))
+
+    def _open_shard(self, name):
+        """Open (or verify) one shard, honoring the no-auto-create rule."""
+        if name in self._stores:
+            return self._stores[name]
+        path = self.paths[name]
+        if not os.path.exists(path):
+            self._unavailable.add(name)
+            raise ShardUnavailable(name)
+        try:
+            store = RevisionStore(path)
+            with store._transaction() as db:
+                if store._budget_limit(db) is None:
+                    raise ValueError(
+                        "shard %r has no history budget enabled" % name)
+                if not store._integrity_enabled(db):
+                    raise ValueError(
+                        "shard %r has no managed route integrity enabled" % name)
+                store_uuid = store._store_uuid(db)
+        except (sqlite3.Error, OSError) as exc:
+            self._unavailable.add(name)
+            raise ShardUnavailable(name) from exc
+        self._unavailable.discard(name)
+        self._stores[name] = store
+        return store
+
+    def _shard(self, name):
+        try:
+            return self._open_shard(name)
+        except ShardUnavailable:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            self._unavailable.add(name)
+            self._stores.pop(name, None)
+            raise ShardUnavailable(name) from exc
+
+    def shard(self, name):
+        """Return the exclusive handle for ``"east"`` or ``"west"``."""
+        if name not in self.SHARDS:
+            raise ValueError("unknown shard %r; expected 'east' or 'west'" % name)
+        return self._handles[name]
+
+    def _reconcile_on_open(self):
+        """Bind/verify shard identities and finish any interrupted decision."""
+        with self._control(write=True) as ctl:
+            row = ctl.execute(
+                "SELECT value FROM pair_meta WHERE name = 'shared_limit'").fetchone()
+            if row is None:
+                raise ValueError("control file is missing pair metadata")
+            if int(row[0]) != self.shared_limit:
+                raise ValueError(
+                    "shared_limit %d does not match the registered limit %s"
+                    % (self.shared_limit, row[0]))
+            registered = {name: (path, uuid_) for name, path, uuid_, _count in
+                          ctl.execute(
+                              "SELECT name, path, uuid, shared_count FROM shard_state")}
+            if not registered:
+                self._register_shards(ctl)
+            else:
+                for name in self.SHARDS:
+                    path, bound_uuid = registered[name]
+                    if os.path.abspath(path) != os.path.abspath(self.paths[name]):
+                        raise ValueError(
+                            "shard %r path does not match the registered file" % name)
+                    if os.path.exists(self.paths[name]):
+                        store = self._open_shard(name)
+                        if store.identity() != bound_uuid:
+                            raise ValueError(
+                                "file at shard %r path is not the registered shard"
+                                % name)
+            self._reconcile_batches(ctl)
+            # Refresh counters for every reachable shard; an unavailable
+            # shard's last known count simply remains in the control file.
+            for name in self.SHARDS:
+                if name in self._unavailable or name not in self._stores:
+                    continue
+                count = self._shared_count(self._stores[name])
+                ctl.execute(
+                    "UPDATE shard_state SET shared_count = ? WHERE name = ?",
+                    (count, name))
+
+    def _register_shards(self, ctl):
+        identities = {}
+        counts = {}
+        for name in self.SHARDS:
+            store = self._open_shard(name)
+            identities[name] = store.identity()
+            counts[name] = self._shared_count(store)
+        if sum(counts.values()) > self.shared_limit:
+            raise SharedCapacity(self.shared_limit)
+        ctl.executemany(
+            "INSERT INTO shard_state(name, path, uuid, shared_count) "
+            "VALUES (?, ?, ?, ?)",
+            ((name, os.path.abspath(self.paths[name]), identities[name],
+              counts[name]) for name in self.SHARDS))
+
+    def _reconcile_batches(self, ctl):
+        """Resolve batch rows left behind by a killed process."""
+        rows = ctl.execute(
+            "SELECT batch_id, state FROM batches").fetchall()
+        active = {batch_id: state for batch_id, state in rows
+                  if state in self._ACTIVE_STATES}
+        # A 'preparing' row means the process died before both shards finished
+        # durable preparation: it has no effect and must not occupy the id.
+        for batch_id, state in list(active.items()):
+            if state == "preparing":
+                ctl.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
+                active.pop(batch_id)
+        if len(active) > 1:
+            raise RuntimeError("control file holds multiple undecided batches")
+        for name in self.SHARDS:
+            if name in self._unavailable or name not in self._stores:
+                continue
+            store = self._stores[name]
+            srow = self._staging_row(store)
+            if not active:
+                if srow is not None:
+                    self._clear_staging(store)
+                continue
+            batch_id, state = next(iter(active.items()))
+            if srow is None:
+                if state == "preparing":
+                    continue
+                raise RuntimeError(
+                    "undecided batch %r has no staging on shard %r"
+                    % (batch_id, name))
+            if srow[0] != batch_id:
+                # Staging belonging to a batch whose decision row never made it.
+                self._clear_staging(store)
+                continue
+            if state == "committing":
+                self._heal_committing(ctl, name, store, batch_id, srow)
+        if len(active) == 1:
+            batch_id, state = next(iter(active.items()))
+            if state == "committing":
+                self._finish_committing_if_complete(ctl, batch_id)
+
+    def _heal_committing(self, ctl, name, store, batch_id, srow):
+        _staged_id, payload, commit_rev = srow
+        if commit_rev is not None:
+            return                      # this shard already published
+        changes = self._load_changes(payload)
+        with store._transaction(write=True) as db:
+            rev = store._commit_apply(db, tuple(changes.items()))
+            db.execute("UPDATE cross_staging SET commit_rev = ? WHERE id = 1",
+                       (rev,))
+
+    def _finish_committing_if_complete(self, ctl, batch_id):
+        revs = {}
+        for name in self.SHARDS:
+            if name not in self._stores:
+                return                  # missing shard: keep waiting
+            row = self._staging_row(self._stores[name])
+            if row is None or row[0] != batch_id or row[2] is None:
+                return
+            revs[name] = row[2]
+        ctl.execute(
+            "UPDATE batches SET state = 'committed', east_rev = ?, "
+            "west_rev = ? WHERE batch_id = ?",
+            (revs["east"], revs["west"], batch_id))
+        ctl.execute(
+            "UPDATE shard_state SET shared_count = shared_count + "
+            "(SELECT east_delta FROM batches WHERE batch_id = ?) "
+            "WHERE name = 'east'", (batch_id,))
+        ctl.execute(
+            "UPDATE shard_state SET shared_count = shared_count + "
+            "(SELECT west_delta FROM batches WHERE batch_id = ?) "
+            "WHERE name = 'west'", (batch_id,))
+        for name in self.SHARDS:
+            self._clear_staging(self._stores[name])
+
+    # ------------------------------------------------------------------
+    # small shared helpers
+
+    @staticmethod
+    def _dump_changes(changes):
+        """JSON-safe encoding; tombstones are [null], values base64 bytes."""
+        doc = [[key, None if value is None else base64.b64encode(value).decode("ascii")]
+               for key, value in sorted(changes.items())]
+        return json.dumps(doc, separators=(",", ":")).encode("utf-8")
+
+    @staticmethod
+    def _load_changes(payload):
+        doc = json.loads(payload.decode("utf-8"))
+        return {key: (None if value is None else base64.b64decode(value))
+                for key, value in doc}
+
+    @staticmethod
+    def _encode_changes(changes):
+        """Canonical bytes for a change mapping; dict order is irrelevant."""
+        parts = []
+        for key in sorted(changes):
+            value = changes[key]
+            parts.append(b"k" + key.encode("utf-8"))
+            parts.append(b"d" if value is None else b"v" + base64.b64encode(value))
+        return b"\x1f".join(parts)
+
+    @classmethod
+    def _changes_hash(cls, changes):
+        return hashlib.sha256(cls._encode_changes(changes)).hexdigest()
+
+    @staticmethod
+    def _staging_row(store):
+        with store._transaction() as db:
+            return db.execute(
+                "SELECT batch_id, changes, commit_rev FROM cross_staging "
+                "WHERE id = 1").fetchone()
+
+    @staticmethod
+    def _write_staging(db, batch_id, payload):
+        db.execute("DELETE FROM cross_staging")
+        db.execute(
+            "INSERT INTO cross_staging(id, batch_id, changes) VALUES (1, ?, ?)",
+            (batch_id, payload))
+
+    @staticmethod
+    def _clear_staging(store):
+        with store._transaction(write=True) as db:
+            db.execute("DELETE FROM cross_staging")
+
+    def _shared_count(self, store, db=None):
+        """Routes whose current target is the literal pool 'shared'."""
+        if db is None:
+            with store._transaction() as own:
+                return self._shared_count(store, own)
+        rev = store._revision(db)
+        routes = store._visible_members(db, RevisionStore.ROUTE_PREFIX, rev)
+        count = 0
+        for key, value in routes.items():
+            _name, target, _fb = RevisionStore._parse_route(key, value)
+            if target == self.SHARED_POOL:
+                count += 1
+        return count
+
+    def _shared_delta(self, store, db, rows):
+        """Signed change in this shard's shared occupancy from ``rows``."""
+        if not any(key.startswith(RevisionStore.ROUTE_PREFIX) for key, _ in rows):
+            return 0
+        rev = store._revision(db)
+        current = store._visible_members(db, RevisionStore.ROUTE_PREFIX, rev)
+        simulated = dict(current)
+        for key, value in rows:
+            if not key.startswith(RevisionStore.ROUTE_PREFIX):
+                continue
+            if value is None:
+                simulated.pop(key, None)
+            else:
+                simulated[key] = value
+
+        def shared_routes(mapping):
+            total = 0
+            for key, value in mapping.items():
+                _name, target, _fb = RevisionStore._parse_route(key, value)
+                if target == self.SHARED_POOL:
+                    total += 1
+            return total
+
+        return shared_routes(simulated) - shared_routes(current)
+
+    def _control_counts(self, ctl):
+        return {name: count for name, count in ctl.execute(
+            "SELECT name, shared_count FROM shard_state")}
+
+    def _active_batch(self, ctl):
+        return ctl.execute(
+            "SELECT batch_id, state, east_hash, west_hash, east_delta, "
+            "west_delta FROM batches WHERE state IN ('prepared', 'committing')"
+        ).fetchone()
+
+    # ------------------------------------------------------------------
+    # admission checks for ordinary local operations
+
+    @staticmethod
+    def _shape_checked(changes):
+        rows = tuple(changes.items())
+        if not rows or any(
+            not isinstance(k, str) or not k
+            or (v is not None and not isinstance(v, bytes))
+            for k, v in rows
+        ):
+            raise ValueError(
+                "expected nonempty string keys and byte values or tombstones")
+        return rows
+
+    @staticmethod
+    def _check_pending_touch(staged_items, rows):
+        staged_keys = {key for key, _value in staged_items}
+        if any(key in staged_keys for key, _value in rows):
+            raise PendingConflict("key")
+
+    def _check_pending_integrity(self, store, db, staged_items):
+        try:
+            rev = store._revision(db)
+            pools = store._visible_members(db, RevisionStore.POOL_PREFIX, rev)
+            routes = store._visible_members(db, RevisionStore.ROUTE_PREFIX, rev)
+            for key, value in staged_items:
+                if key.startswith(RevisionStore.POOL_PREFIX):
+                    section = pools
+                elif key.startswith(RevisionStore.ROUTE_PREFIX):
+                    section = routes
+                else:
+                    continue
+                if value is None:
+                    section.pop(key, None)
+                else:
+                    section[key] = value
+            RevisionStore._validate_alloc_config(pools, routes)
+        except InvalidAllocation:
+            raise PendingConflict("integrity")
+
+    def _check_write_then_pending_history(self, store, db, rows, staged_items):
+        limit = store._budget_limit(db)
+        if limit is None:
+            return
+        db.execute("SAVEPOINT pending_probe")
+        try:
+            store._commit_apply(db, rows)
+            try:
+                store._commit_apply(db, staged_items)
+            except HistoryFull:
+                raise PendingConflict("history")
+            except InvalidAllocation:
+                # The static integrity overlay already covers this, but keep
+                # the precedence explicit if the simulated commit reaches it.
+                raise PendingConflict("integrity")
+            if store._required_count(db) > limit:
+                raise PendingConflict("history")
+        finally:
+            db.execute("ROLLBACK TO pending_probe")
+            db.execute("RELEASE SAVEPOINT pending_probe")
+
+    def _check_view_then_pending_history(self, store, db, staged_items):
+        limit = store._budget_limit(db)
+        if limit is None:
+            return
+        rev = store._revision(db)
+        db.execute("SAVEPOINT pending_probe")
+        try:
+            db.execute("INSERT INTO views(rev) VALUES (?)", (rev,))
+            try:
+                store._commit_apply(db, staged_items)
+            except HistoryFull:
+                raise PendingConflict("history")
+            except InvalidAllocation:
+                raise PendingConflict("integrity")
+            if store._required_count(db) > limit:
+                raise PendingConflict("history")
+        finally:
+            db.execute("ROLLBACK TO pending_probe")
+            db.execute("RELEASE SAVEPOINT pending_probe")
+
+    def _pending_from_row(self, active, staging):
+        """Build (active, staged item rows) from already-fetched rows."""
+        if active is None or staging is None or staging[0] != active[0]:
+            return None
+        return active, tuple(self._load_changes(staging[1]).items())
+
+    def _check_pending_shared(self, ctl, name, active, db, store, rows):
+        delta_idx = 4 if name == "east" else 5
+        pending_delta = active[delta_idx]
+        counts = self._control_counts(ctl)
+        local_delta = self._shared_delta(store, db, rows)
+        if sum(counts.values()) + local_delta + pending_delta > self.shared_limit:
+            raise SharedCapacity(self.shared_limit)
+
+    def _probe_local_write(self, name, store, db, rows, ctl, opening_view):
+        """Run every admission rule; callers own both open transactions."""
+        active = self._active_batch(ctl)
+        if not opening_view:
+            local_delta = self._shared_delta(store, db, rows)
+            counts = self._control_counts(ctl)
+            if sum(counts.values()) + local_delta > self.shared_limit:
+                raise SharedCapacity(self.shared_limit)
+        else:
+            local_delta = 0
+        if active is None:
+            return local_delta
+        staging = db.execute(
+            "SELECT batch_id, changes FROM cross_staging WHERE id = 1").fetchone()
+        pending = self._pending_from_row(active, staging)
+        if pending is None:
+            return local_delta
+        active_row, staged_items = pending
+        if not opening_view:
+            self._check_pending_touch(staged_items, rows)      # reason: key
+        self._check_pending_integrity(store, db, staged_items)  # reason: integrity
+        if opening_view:
+            self._check_view_then_pending_history(store, db, staged_items)
+        else:
+            self._check_write_then_pending_history(store, db, rows, staged_items)
+        if not opening_view:
+            self._check_pending_shared(ctl, name, active_row, db, store, rows)
+        return local_delta
+
+    def _local_apply(self, name, changes):
+        store = self._shard(name)
+        rows = self._shape_checked(changes)
+
+        # Phase 1: every check runs inside the shard's own write transaction,
+        # reading control state through a separate, read-only connection.  The
+        # control file is never written while a shard write lock is held, so
+        # the two files cannot deadlock against each other.
+        with store._transaction(write=True) as db:
+            db.execute("SAVEPOINT local_probe")
+            try:
+                store._commit_apply(db, rows)
+            except BaseException:
+                db.execute("ROLLBACK TO local_probe")
+                db.execute("RELEASE SAVEPOINT local_probe")
+                raise
+            db.execute("ROLLBACK TO local_probe")
+            db.execute("RELEASE SAVEPOINT local_probe")
+            with self._control() as ctl:
+                local_delta = self._probe_local_write(
+                    name, store, db, rows, ctl, False)
+            # All admission rules passed: really commit on this shard.
+            rev = store._commit_apply(db, rows)
+
+        # Phase 2: move the shared counter in its own control transaction.
+        if local_delta:
+            with self._control(write=True) as ctl:
+                ctl.execute(
+                    "UPDATE shard_state SET shared_count = shared_count + ? "
+                    "WHERE name = ?", (local_delta, name))
+        return rev
+
+    def _local_open_view(self, name):
+        store = self._shard(name)
+        with store._transaction(write=True) as db:
+            if db.execute("SELECT COUNT(*) FROM views").fetchone()[0] \
+                    >= RevisionStore.MAX_VIEWS:
+                raise ValueError("too many open views")
+            with self._control() as ctl:
+                self._probe_local_write(name, store, db, (), ctl, True)
+            return db.execute(
+                "INSERT INTO views(rev) VALUES (?)",
+                (store._revision(db),)).lastrowid
+
+    # ------------------------------------------------------------------
+    # cross-shard publish
+
+    @staticmethod
+    def _validate_batch_map(changes, label):
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError("%s changes must be a nonempty mapping" % label)
+        if len(changes) > ShardPair.MAX_BATCH_KEYS:
+            raise ValueError("a cross batch may touch at most %d keys per shard"
+                             % ShardPair.MAX_BATCH_KEYS)
+        total = 0
+        for key, value in changes.items():
+            if not isinstance(key, str) or not key \
+                    or (value is not None and not isinstance(value, bytes)):
+                raise ValueError(
+                    "expected nonempty string keys and byte values or tombstones")
+            key_bytes = len(key.encode("utf-8"))
+            if key_bytes > ShardPair.MAX_KEY_BYTES:
+                raise ValueError("cross batch key exceeds %d UTF-8 bytes: %r"
+                                 % (ShardPair.MAX_KEY_BYTES, key))
+            total += key_bytes + (0 if value is None else len(value))
+        if total > ShardPair.MAX_BATCH_BYTES:
+            raise ValueError(
+                "%s batch keys and values exceed %d KiB"
+                % (label, ShardPair.MAX_BATCH_BYTES // 1024))
+
+    def _validate_batch_id(self, batch_id):
+        if not isinstance(batch_id, str) \
+                or self._BATCH_ID_RE.fullmatch(batch_id) is None:
+            raise ValueError(
+                "batch_id must be 1-%d ASCII letters, digits, '-' or '_'"
+                % self.MAX_BATCH_ID_LEN)
+
+    def apply_cross(self, batch_id, east_changes, west_changes, *,
+                    checkpoint=None):
+        """Publish one batch over both shards, with crash-safe continuation."""
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable or None")
+        self._validate_batch_id(batch_id)
+        self._validate_batch_map(east_changes, "east")
+        self._validate_batch_map(west_changes, "west")
+        maps = {"east": east_changes, "west": west_changes}
+        hashes = {name: self._changes_hash(maps[name]) for name in self.SHARDS}
+
+        with self._control(write=True) as ctl:
+            row = ctl.execute(
+                "SELECT state, east_hash, west_hash, east_rev, west_rev "
+                "FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            if row is not None:
+                state, east_hash, west_hash, east_rev, west_rev = row
+                if east_hash != hashes["east"] or west_hash != hashes["west"]:
+                    raise ValueError(
+                        "batch %r was prepared with different changes" % batch_id)
+                if state == "committed":
+                    # Idempotent replay: no revision, no event, no callback;
+                    # works even with one shard currently unavailable.
+                    return (east_rev, west_rev)
+                if state == "preparing":
+                    # The previous process died before durable preparation.
+                    ctl.execute("DELETE FROM batches WHERE batch_id = ?",
+                                (batch_id,))
+                    row = None
+                # prepared/committing fall through below.
+            if row is None:
+                active = ctl.execute(
+                    "SELECT batch_id FROM batches WHERE state IN "
+                    "('prepared', 'committing')").fetchone()
+                if active is not None:
+                    raise BatchBusy(active[0])
+                committed_count = ctl.execute(
+                    "SELECT COUNT(*) FROM batches WHERE state = 'committed'").fetchone()[0]
+                if committed_count >= self.MAX_REPLAY_CREDENTIALS:
+                    raise OverflowError(
+                        "replay credential table is full (%d committed batches)"
+                        % self.MAX_REPLAY_CREDENTIALS)
+                # Provisional reservation; swept as a no-op if we crash early.
+                ctl.execute(
+                    "INSERT INTO batches(batch_id, state, east_hash, west_hash, "
+                    "east_delta, west_delta) VALUES (?, 'preparing', ?, ?, 0, 0)",
+                    (batch_id, hashes["east"], hashes["west"]))
+                starting = True
+            else:
+                starting = False
+
+        # Starting or continuing an undecided batch needs both shards.
+        for name in self.SHARDS:
+            self._shard(name)
+
+        if not starting:
+            return self._continue_undecided(batch_id, checkpoint)
+
+        # Durable preparation.  The probe and the staging write share one
+        # shard transaction, so a concurrent local write cannot invalidate the
+        # staging between validation and persistence.
+        payloads = {}
+        deltas = {}
+        for name in self.SHARDS:
+            store = self._stores[name]
+            rows = tuple(maps[name].items())
+            payload = self._dump_changes(maps[name])
+            payloads[name] = payload
+            with store._transaction(write=True) as db:
+                db.execute("SAVEPOINT cross_probe")
+                try:
+                    store._commit_apply(db, rows)
+                finally:
+                    db.execute("ROLLBACK TO cross_probe")
+                    db.execute("RELEASE SAVEPOINT cross_probe")
+                deltas[name] = self._shared_delta(store, db, rows)
+                self._write_staging(db, batch_id, payload)
+
+        # The shared pool is one budget across both shards.  The check and the
+        # state flip are one control transaction; staging cleanup on the shard
+        # files happens in separate transactions (never while holding the
+        # control write lock, so the two files cannot deadlock).
+        with self._control(write=True) as ctl:
+            counts = self._control_counts(ctl)
+            over = counts["east"] + deltas["east"] \
+                + counts["west"] + deltas["west"] > self.shared_limit
+            if over:
+                ctl.execute("DELETE FROM batches WHERE batch_id = ?",
+                            (batch_id,))
+            else:
+                ctl.execute(
+                    "UPDATE batches SET state = 'prepared', east_delta = ?, "
+                    "west_delta = ? WHERE batch_id = ?",
+                    (deltas["east"], deltas["west"], batch_id))
+        if over:
+            for name in self.SHARDS:
+                self._clear_staging(self._stores[name])
+            raise SharedCapacity(self.shared_limit)
+
+        if checkpoint is not None:
+            checkpoint("prepared")
+
+        return self._commit_batch(batch_id, checkpoint)
+
+    def _continue_undecided(self, batch_id, checkpoint):
+        """Resume a 'prepared' or 'committing' row after reopen/retry."""
+        with self._control(write=True) as ctl:
+            state = ctl.execute(
+                "SELECT state FROM batches WHERE batch_id = ?",
+                (batch_id,)).fetchone()[0]
+        if state == "committing":
+            return self._resume_committing(batch_id, checkpoint)
+        # Staging must still be present on both shards; a missing row means
+        # the preparation never actually completed (preparing-style crash).
+        for name in self.SHARDS:
+            row = self._staging_row(self._stores[name])
+            if row is None or row[0] != batch_id:
+                raise RuntimeError(
+                    "batch %r is marked prepared but shard %r lost its staging"
+                    % (batch_id, name))
+        return self._commit_batch(batch_id, checkpoint)
+
+    def _commit_batch(self, batch_id, checkpoint):
+        """Publish prepared staging on both shards and record the decision."""
+        revs = {}
+        for name in self.SHARDS:
+            store = self._stores[name]
+            with store._transaction(write=True) as db:
+                srow = db.execute(
+                    "SELECT changes, commit_rev FROM cross_staging "
+                    "WHERE id = 1").fetchone()
+                if srow is None:
+                    raise RuntimeError(
+                        "staging for batch %r is missing on shard %r"
+                        % (batch_id, name))
+                if srow[1] is not None:
+                    # A previous process already published this shard.
+                    revs[name] = srow[1]
+                    continue
+                changes = self._load_changes(srow[0])
+                rev = store._commit_apply(db, tuple(changes.items()))
+                db.execute("UPDATE cross_staging SET commit_rev = ? WHERE id = 1",
+                           (rev,))
+                revs[name] = rev
+            with self._control(write=True) as ctl:
+                ctl.execute(
+                    "UPDATE batches SET state = 'committing' WHERE batch_id = ?",
+                    (batch_id,))
+
+        with self._control(write=True) as ctl:
+            ctl.execute(
+                "UPDATE batches SET state = 'committed', east_rev = ?, "
+                "west_rev = ? WHERE batch_id = ?",
+                (revs["east"], revs["west"], batch_id))
+            ctl.execute(
+                "UPDATE shard_state SET shared_count = shared_count + "
+                "(SELECT east_delta FROM batches WHERE batch_id = ?) "
+                "WHERE name = 'east'", (batch_id,))
+            ctl.execute(
+                "UPDATE shard_state SET shared_count = shared_count + "
+                "(SELECT west_delta FROM batches WHERE batch_id = ?) "
+                "WHERE name = 'west'", (batch_id,))
+        for name in self.SHARDS:
+            self._clear_staging(self._stores[name])
+        if checkpoint is not None:
+            checkpoint("committed")
+        return (revs["east"], revs["west"])
+
+    def _resume_committing(self, batch_id, checkpoint):
+        """Finish a decision whose shard commits were interrupted by a crash."""
+        revs = {}
+        for name in self.SHARDS:
+            store = self._stores[name]
+            row = self._staging_row(store)
+            if row is None or row[0] != batch_id:
+                raise RuntimeError(
+                    "staging for batch %r is missing on shard %r"
+                    % (batch_id, name))
+            if row[2] is None:
+                changes = self._load_changes(row[1])
+                with store._transaction(write=True) as db:
+                    rev = store._commit_apply(db, tuple(changes.items()))
+                    db.execute(
+                        "UPDATE cross_staging SET commit_rev = ? WHERE id = 1",
+                        (rev,))
+                revs[name] = rev
+                with self._control(write=True) as ctl:
+                    ctl.execute(
+                        "UPDATE batches SET state = 'committing' "
+                        "WHERE batch_id = ?", (batch_id,))
+            else:
+                revs[name] = row[2]
+
+        with self._control(write=True) as ctl:
+            current = ctl.execute(
+                "SELECT state, east_rev, west_rev FROM batches "
+                "WHERE batch_id = ?", (batch_id,)).fetchone()
+            if current[0] == "committed":
+                result = (current[1], current[2])
+            else:
+                ctl.execute(
+                    "UPDATE batches SET state = 'committed', east_rev = ?, "
+                    "west_rev = ? WHERE batch_id = ?",
+                    (revs["east"], revs["west"], batch_id))
+                ctl.execute(
+                    "UPDATE shard_state SET shared_count = shared_count + "
+                    "(SELECT east_delta FROM batches WHERE batch_id = ?) "
+                    "WHERE name = 'east'", (batch_id,))
+                ctl.execute(
+                    "UPDATE shard_state SET shared_count = shared_count + "
+                    "(SELECT west_delta FROM batches WHERE batch_id = ?) "
+                    "WHERE name = 'west'", (batch_id,))
+                result = (revs["east"], revs["west"])
+        for name in self.SHARDS:
+            self._clear_staging(self._stores[name])
+        if checkpoint is not None:
+            checkpoint("committed")
+        return result
+
+    # ------------------------------------------------------------------
+    # paired reads
+
+    def read_pair(self, east_keys, west_keys):
+        """Read both shards from one logical cut; both must be reachable."""
+        key_lists = {}
+        for label, keys in (("east", east_keys), ("west", west_keys)):
+            key_lists[label] = RevisionStore._read_keys(keys)
+            if len(key_lists[label]) > self.MAX_READ_KEYS:
+                raise ValueError("a paired read may request at most %d keys "
+                                 "per shard" % self.MAX_READ_KEYS)
+        # Fail fast if either file is gone; never return half a result.
+        for name in self.SHARDS:
+            self._shard(name)
+        conns = {}
+        try:
+            for name in self.SHARDS:
+                try:
+                    conn = sqlite3.connect(self.paths[name], timeout=30)
+                    conn.execute("BEGIN")          # deferred snapshot per shard
+                    conns[name] = conn
+                except (sqlite3.Error, OSError) as exc:
+                    raise ShardUnavailable(name) from exc
+            result = {}
+            for name in self.SHARDS:
+                db = conns[name]
+                rev = RevisionStore._revision(db)
+                result[name] = {}
+                for key in key_lists[name]:
+                    try:
+                        row = db.execute(
+                            "SELECT value FROM history WHERE key = ? AND rev <= ? "
+                            "ORDER BY rev DESC LIMIT 1", (key, rev)).fetchone()
+                    except (sqlite3.Error, OSError) as exc:
+                        raise ShardUnavailable(name) from exc
+                    result[name][key] = None if row is None else row[0]
+        except ShardUnavailable:
+            for conn in conns.values():
+                conn.rollback()
+                conn.close()
+            raise
+        for conn in conns.values():
+            conn.rollback()
+            conn.close()
+        return {"east": result["east"], "west": result["west"]}
